@@ -5,6 +5,7 @@ from datetime import datetime
 import pandas as pd
 import requests
 import streamlit as st
+import zipfile
 
 LOCAL_EXCEL_PATH = "dati.xlsx"
 
@@ -146,6 +147,12 @@ def _github_put_file(cfg, content_bytes: bytes, sha: str | None, commit_message:
         raise RuntimeError(f"Errore salvataggio GitHub ({resp.status_code}): {resp.text}")
 
 
+def _safe_read_xlsx(content: bytes):
+    if not content:
+        raise zipfile.BadZipFile("File vuoto")
+    return _xlsx_bytes_to_dfs(content)
+
+
 def load_all_data():
     """Carica profili e partite da GitHub (se configurato) oppure da dati.xlsx locale."""
     cfg = _get_github_config()
@@ -154,7 +161,7 @@ def load_all_data():
             raw_bytes, sha = _github_get_file(cfg)
             st.session_state["gh_file_sha"] = sha
             if raw_bytes:
-                p_df, m_df = _xlsx_bytes_to_dfs(raw_bytes)
+                p_df, m_df = _safe_read_xlsx(raw_bytes)
                 with open(LOCAL_EXCEL_PATH, "wb") as f:
                     f.write(raw_bytes)
                 return p_df, m_df, "GitHub"
@@ -166,13 +173,29 @@ def load_all_data():
             with open(LOCAL_EXCEL_PATH, "wb") as f:
                 f.write(fresh_bytes)
             return p_df, m_df, "GitHub (inizializzato)"
+        except zipfile.BadZipFile:
+            p_df, m_df = _empty_dataframes()
+            fresh_bytes = _dfs_to_xlsx_bytes(p_df, m_df)
+            try:
+                sha = st.session_state.get("gh_file_sha")
+                _github_put_file(cfg, fresh_bytes, sha, "Ripara dati.xlsx")
+                _, new_sha = _github_get_file(cfg)
+                st.session_state["gh_file_sha"] = new_sha
+                with open(LOCAL_EXCEL_PATH, "wb") as f:
+                    f.write(fresh_bytes)
+                return p_df, m_df, "GitHub (riparato)"
+            except Exception as exc:
+                st.warning(f"Sync GitHub non riuscita: {exc}")
         except Exception as exc:
             st.warning(f"Sync GitHub non riuscita, uso copia locale se presente: {exc}")
 
     if os.path.exists(LOCAL_EXCEL_PATH):
-        with open(LOCAL_EXCEL_PATH, "rb") as f:
-            p_df, m_df = _xlsx_bytes_to_dfs(f.read())
-        return p_df, m_df, "Locale"
+        try:
+            with open(LOCAL_EXCEL_PATH, "rb") as f:
+                p_df, m_df = _safe_read_xlsx(f.read())
+            return p_df, m_df, "Locale"
+        except zipfile.BadZipFile:
+            pass
 
     p_df, m_df = _empty_dataframes()
     fresh_bytes = _dfs_to_xlsx_bytes(p_df, m_df)
